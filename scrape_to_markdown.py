@@ -1,6 +1,36 @@
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from bs4 import BeautifulSoup, NavigableString
 import re
+import os
+import json
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, MofNCompleteColumn, TimeElapsedColumn
+from ui import ok, err, warn, info, plain, debug, console
+
+# [reason] 全域首頁書名快取，避免三級結構重複請求首頁
+_book_name_cache = {}
+
+def get_default_session():
+    """建立具備瀏覽器偽裝標頭與 429/50x 自動退避重試的 Session"""
+    session = requests.Session()
+    session.headers.update({
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7',
+    })
+    # [reason] 自動退避重試：遇 429 (限流) 或 50x (臨時中斷) 自動延遲重試
+    retry_strategy = Retry(
+        total=3,
+        backoff_factor=1,
+        status_forcelist=[429, 500, 502, 503, 504],
+        raise_on_status=False
+    )
+    adapter = HTTPAdapter(max_retries=retry_strategy, pool_connections=10, pool_maxsize=10)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
 
 def fullwidth_to_halfwidth(text):
     """
@@ -62,15 +92,56 @@ def convert_quotes(text):
             result.append(char)
     return ''.join(result)
 
+# [reason] 標題中文數字綱號判斷：排除量詞與成詞素，防止「一個XX」等數量/固定詞被誤切
+_CHINESE_NON_ORDINAL_FOLLOWING_CHARS = frozenset(
+    # 常見量詞（名量詞、動量詞、度量衡，繁簡）
+    "個个位隻只條条種种件處处段面門门部本冊册篇章節节句字樣样類类項项"
+    "名座束柄口頭头匹顆颗粒排群幫帮層层步代期次回番遍陣阵場场輪轮棟栋"
+    "間间宗款幅具堂雙双副支套臺台把包袋瓶箱盒桶車车輛辆道卷首筆笔點点"
+    "尊塊块份串滴片張张縷缕艘"
+    # 與小寫數字（尤指「一」）構成固定詞、副詞或連詞之成詞素
+    "切般同致生再心體体概律起直齊齐併并向貫贯旦準准時时定統统覽览如"
+)
+
+_CHINESE_NUMERAL_PATTERN = re.compile(
+    r'^([零〇一二三四五六七八九十百千壹贰貳叁參肆伍陆陸柒捌玖拾佰仟]+)(.*)$'
+)
+
+_UPPER_CHINESE_NUMERALS = frozenset("壹贰貳叁參肆伍陆陸柒捌玖拾佰仟")
+_SPECIAL_COMPOUND_PREFIXES = ("三一神",)
+
 def format_heading_title(element):
-    title_text = fullwidth_to_halfwidth(element.get_text(strip=True))
-    title_text = re.sub(
-        r'^([零〇一二三四五六七八九十百千壹贰貳叁參肆伍陆陸柒捌玖拾佰仟]+)(?=[^\s、，,。；;：:])',
-        r'\1　',
-        title_text,
-        count=1
-    )
-    return title_text
+    """格式化標題文字：大綱序號後補全形空格，排除數量詞（如「一個」）與固定詞彙（如「一切」）"""
+    raw_text = element.get_text(strip=True) if hasattr(element, 'get_text') else str(element).strip()
+    title_text = fullwidth_to_halfwidth(raw_text)
+
+    if title_text.startswith(_SPECIAL_COMPOUND_PREFIXES):
+        return title_text
+
+    match = _CHINESE_NUMERAL_PATTERN.match(title_text)
+    if not match:
+        return title_text
+
+    numeral, remainder = match.group(1), match.group(2)
+    if not remainder:
+        return title_text
+
+    first_char = remainder[0]
+
+    # 已有空格或標點符號，不重複添加
+    if first_char in " \t\u3000、，,。；;：:·-—()（）[]【】":
+        return title_text
+
+    # 若為大寫中文數字綱號（如「壹神聖三一」），一律補全形空格
+    if any(c in _UPPER_CHINESE_NUMERALS for c in numeral):
+        return f"{numeral}　{remainder}"
+
+    # 小寫中文數字：若接量詞或固定片語成詞素，判定非綱號序數，保持原貌
+    if first_char in _CHINESE_NON_ORDINAL_FOLLOWING_CHARS:
+        return title_text
+
+    # 其餘視為綱號（如「一神聖的啟示」），補全形空格
+    return f"{numeral}　{remainder}"
 
 def extract_content_text(container):
     for modal in container.find_all('div', class_='modal'):
@@ -92,11 +163,11 @@ def extract_content_text(container):
 
     return container.get_text(strip=True)
 
-def extract_book_name(soup, url=None):
+def extract_book_name(soup, url=None, session=None):
     """
     從網頁中提取書名
     從 <a class="brandtitle header__link"> 元素中提取
-    對於三級結構（X-Y-Z.html），會嘗試從書籍首頁（X.html）獲取真正的書名
+    對於三級結構（X-Y-Z.html），會嘗試從書籍首頁（X.html）獲取真正的書名（具備記憶體快取）
     """
     brandtitle = soup.find('a', class_='brandtitle')
     if brandtitle:
@@ -109,14 +180,22 @@ def extract_book_name(soup, url=None):
             if match:
                 book_id = match.group(1)
                 book_base_url = re.sub(r'/(\d+)-\d+-\d+\.html', f'/{book_id}.html', url)
+                if book_base_url in _book_name_cache:
+                    return _book_name_cache[book_base_url]
+
                 try:
-                    response = requests.get(book_base_url)
+                    client = session or requests
+                    response = client.get(book_base_url, timeout=10)
                     response.encoding = 'utf-8'
-                    base_soup = BeautifulSoup(response.text, 'html.parser')
+                    try:
+                        base_soup = BeautifulSoup(response.text, 'lxml')
+                    except Exception:
+                        base_soup = BeautifulSoup(response.text, 'html.parser')
                     base_brandtitle = base_soup.find('a', class_='brandtitle')
                     if base_brandtitle:
                         book_name = base_brandtitle.get_text(strip=True)
-                except:
+                        _book_name_cache[book_base_url] = book_name
+                except Exception:
                     # 如果獲取失敗，移除卷/冊等前綴
                     book_name = re.sub(r'^(卷[一二三四五六七八九十百]+|第\d+[册冊]|第[一二三四五六七八九十]+[册冊])\s+', '', book_name)
         
@@ -170,19 +249,23 @@ def extract_article_number_from_url(url):
         return match.group(1)
     return None
 
-def scrape_to_markdown(url, output_file=None):
+def scrape_to_markdown(url, output_file=None, session=None):
     """
     從指定網頁抓取內容並轉換為 Markdown 格式
     移除所有超連結及其內部文字，保持原有排版和分段
     """
-    # 獲取網頁內容
-    response = requests.get(url)
+    client = session or requests
+    debug(f"請求開始：{url}")
+    response = client.get(url, timeout=15)
     response.encoding = 'utf-8'
-    soup = BeautifulSoup(response.text, 'html.parser')
+    try:
+        soup = BeautifulSoup(response.text, 'lxml')
+    except Exception:
+        soup = BeautifulSoup(response.text, 'html.parser')
     
     # 如果沒有指定輸出檔案名，自動生成
     if output_file is None:
-        book_name = extract_book_name(soup, url)
+        book_name = extract_book_name(soup, url, session=session)
         volume_name = extract_volume_name(soup)
         chapter_num = extract_chapter_number(url)
         
@@ -225,14 +308,14 @@ def scrape_to_markdown(url, output_file=None):
         if main:
             selector_desc = f"<{tag_name} class='{attrs.get('class')}'>" if attrs.get('class') else f"<{tag_name}>"
             if tag_name != 'div' or attrs.get('class') != 'main':
-                print(f"資訊：使用備用選擇器 {selector_desc}")
+                debug(f"使用備用選擇器 {selector_desc}")
             break
     
     if not main:
-        print("警告：找不到主要內容區域")
-        print("除錯資訊：網頁的前幾層標籤：")
+        warn("找不到主要內容區域")
+        plain("除錯資訊：網頁的前幾層標籤：")
         for tag in soup.find_all(limit=10):
-            print(f"  <{tag.name}> class={tag.get('class')}, id={tag.get('id')}")
+            plain(f"  <{tag.name}> class={tag.get('class')}, id={tag.get('id')}")
         return
     
     # 遍歷主要內容區域的所有直接子元素
@@ -281,40 +364,92 @@ def scrape_to_markdown(url, output_file=None):
     with open(output_file, 'w', encoding='utf-8') as f:
         f.write(content)
     
-    print(f"成功生成 Markdown 文件：{output_file}")
-    print(f"總行數：{len(markdown_lines)}")
+    debug(f"成功生成 Markdown 文件：{output_file} (行數：{len(markdown_lines)})")
 
-def process_urls_from_file(txt_file):
+def process_urls_from_file(txt_file, concurrency=None):
     """
     從 txt 檔案讀取 URL 列表並批次處理
-    每行一個 URL
+    每行一個 URL，支援安全溫和多執行緒平行爬取
     """
     try:
         with open(txt_file, 'r', encoding='utf-8') as f:
             urls = [line.strip() for line in f if line.strip() and not line.strip().startswith('#')]
         
         total = len(urls)
-        print(f"讀取到 {total} 個 URL")
-        print("=" * 50)
+        info(f"讀取到 {total} 個 URL")
+        
+        if concurrency is None:
+            # [reason] 從 config.json 讀取併發設定，預設為安全溫和的 3 執行緒
+            try:
+                config_path = os.path.join(os.path.dirname(__file__), "config.json")
+                if os.path.exists(config_path):
+                    with open(config_path, "r", encoding="utf-8") as cf:
+                        cfg = json.load(cf)
+                        concurrency = int(cfg.get("crawler_concurrency", 3))
+                else:
+                    concurrency = 3
+            except Exception:
+                concurrency = 3
+        
+        concurrency = max(1, concurrency)
+        session = get_default_session()
+        debug(f"爬蟲併發執行緒數：{concurrency}")
         
         success_count = 0
         fail_count = 0
+        failures = []
         
-        for idx, url in enumerate(urls, 1):
-            print(f"\n[{idx}/{total}] 處理：{url}")
-            try:
-                scrape_to_markdown(url)
-                success_count += 1
-            except Exception as e:
-                print(f"錯誤：{e}")
-                fail_count += 1
-            print("-" * 50)
+        # [reason] Live 原地重繪依賴單一 Console：Progress 必須與訊息輸出共用同一實例，
+        # 否則跨 Console 寫入使游標位置失準，每次重繪疊一行
+        progress = Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+            console=console,
+        )
+        with progress:
+            task = progress.add_task("爬取中...", total=total)
+            if concurrency == 1 or total <= 1:
+                for idx, url in enumerate(urls, 1):
+                    try:
+                        scrape_to_markdown(url, session=session)
+                        success_count += 1
+                    except Exception as e:
+                        failures.append((idx, url, str(e)))
+                        fail_count += 1
+                    progress.advance(task)
+            else:
+                def fetch_single(idx, u):
+                    try:
+                        scrape_to_markdown(u, session=session)
+                        return idx, u, True, None
+                    except Exception as err_msg:
+                        return idx, u, False, str(err_msg)
+                
+                with ThreadPoolExecutor(max_workers=concurrency) as executor:
+                    futures = [executor.submit(fetch_single, idx, u) for idx, u in enumerate(urls, 1)]
+                    for future in as_completed(futures):
+                        idx, u, ok_flag, err_msg = future.result()
+                        if ok_flag:
+                            success_count += 1
+                        else:
+                            failures.append((idx, u, err_msg))
+                            fail_count += 1
+                        progress.advance(task)
         
-        print(f"\n完成！成功：{success_count}，失敗：{fail_count}")
+        for idx, u, err_msg in failures:
+            warn(f"[{idx}/{total}] 失敗：{u} ({err_msg})")
+        
+        if fail_count:
+            err(f"完成！成功：{success_count}，失敗：{fail_count}")
+        else:
+            ok(f"完成！成功：{success_count}，失敗：{fail_count}")
         
     except FileNotFoundError:
-        print(f"錯誤：找不到檔案 {txt_file}")
-        print("請創建一個 urls.txt 檔案，每行一個 URL")
+        err(f"找不到檔案 {txt_file}")
+        err("請創建一個 urls.txt 檔案，每行一個 URL")
 
 if __name__ == '__main__':
     import sys
@@ -325,5 +460,5 @@ if __name__ == '__main__':
     else:
         txt_file = "urls.txt"
     
-    print(f"從檔案讀取 URL：{txt_file}")
+    info(f"從檔案讀取 URL：{txt_file}")
     process_urls_from_file(txt_file)

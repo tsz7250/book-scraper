@@ -11,80 +11,127 @@ import glob
 import sys
 import json
 import subprocess
-import traceback
+import time
 import pypandoc
 from docx import Document
 from docx.shared import Pt
 from docx2pdf import convert as docx2pdf_convert
 import torch
 import torch.nn.functional as F
+import bertcc.utils.constants
 from bertcc.converter import ChineseConverter, ConversionConfig
-from bertcc.utils.constants import sc_dict, scp_set
+from bertcc.utils.constants import scp_set
+from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, MofNCompleteColumn, TimeElapsedColumn
+from ui import ok, err, warn, info, plain, debug, banner, console, VERBOSE
+
+# [reason] 罕見異體字自動剪枝：剔除現代非獨立常用之異體字，避免均等 Softmax 誤選
+_rare_variants = frozenset("懞衕閤寀鈡栝儁脩囌賙曏闂紥")
+_clean_sc_dict = dict(bertcc.utils.constants.sc_dict)
+for _char, _candidates in list(_clean_sc_dict.items()):
+    _cleaned = [c for c in _candidates if c not in _rare_variants]
+    if _cleaned:
+        _clean_sc_dict[_char] = _cleaned
+bertcc.utils.constants.sc_dict = _clean_sc_dict
+sc_dict = _clean_sc_dict
+
+# [reason] BERT 模型與 Word COM proxy 的解構(main() 返回時 frame 清除觸發)耗約
+# 2.3 秒且發生在總結訊息之後；把參考移入 keepalive 防解構，程序隨即由 __main__
+# 的 TerminateProcess 結束，改由 OS 直接回收，使用者零等待
+_KEEPALIVE = []
+# 自有 Word 實例的 PID；取不到時退回 Quit 慢速路徑
+_WORD_PID = []
 
 
 class ContextAwareChineseConverter(ChineseConverter):
-    """修正 BertCC 0.1.0 候選字評分錯誤。"""
+    """修正 BertCC 0.1.0 候選字評分錯誤，融合 OpenCC 權威詞庫與罕字自動剪枝。"""
+
+    def _load_model(self):
+        """載入本地快取 BERT 模型，優先使用 GPU (CUDA)，若無 GPU 則以 CPU 動態量化加速。"""
+        from transformers import AutoTokenizer, AutoModelForMaskedLM
+
+        # [reason] 優先使用 GPU (CUDA)；若無則自動降級為 CPU
+        device = torch.device(
+            "cuda" if torch.cuda.is_available() and torch.cuda.device_count() > 0 else "cpu"
+        )
+        self.device = device
+        device_name = ""
+        if device.type == "cuda":
+            try:
+                device_name = f" ({torch.cuda.get_device_name(0)})"
+            except Exception:
+                pass
+        info(f"簡轉繁推論裝置：{device}" + (device_name if device.type == "cuda" else " (CPU 動態量化模式)"))
+
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(
+                self.config.model_name, local_files_only=True
+            )
+            model = AutoModelForMaskedLM.from_pretrained(
+                self.config.model_name, local_files_only=True, low_cpu_mem_usage=True
+            )
+        except Exception:
+            tokenizer = AutoTokenizer.from_pretrained(self.config.model_name)
+            model = AutoModelForMaskedLM.from_pretrained(self.config.model_name)
+
+        if device.type == "cuda":
+            model = model.to(device)
+            model.eval()
+        else:
+            # [reason] CPU 模式啟用 int8 動態量化加速
+            try:
+                model = torch.quantization.quantize_dynamic(
+                    model, {torch.nn.Linear}, dtype=torch.qint8
+                )
+            except Exception:
+                pass
+            model.eval()
+
+        return model, tokenizer
 
     def __init__(self, config):
         super().__init__(config)
-        self.phrase_trie = {}
-        dictionary_path = os.path.join(
-            os.path.dirname(__file__), "data", "tongwen_s2t_phrase.min.json"
-        )
-        with open(dictionary_path, encoding="utf-8") as dictionary_file:
-            phrase_groups = json.load(dictionary_file)
+        import opencc
+        self.opencc = opencc.OpenCC("s2tw")
 
-        for source, target in phrase_groups[0].items():
-            if len(source) != len(target):
-                continue
-            if not all(
-                source_char == target_char
-                or target_char in sc_dict.get(source_char, ())
-                for source_char, target_char in zip(source, target)
-            ):
-                continue
-
-            node = self.phrase_trie
-            for character in source:
-                node = node.setdefault(character, {})
-            node[None] = target
-
-    def convert(self, input_str, show_details=False):
+    def convert(self, input_str, show_details=False, progress_state=None):
         if not input_str:
             return ""
 
-        batches = self._split_into_batches(input_str)
-        converted_batches = []
-        confident_choices = {}
-        matches = []
-        index = 0
-        while index < len(input_str):
-            node = self.phrase_trie
-            cursor = index
-            match = None
-            while cursor < len(input_str) and input_str[cursor] in node:
-                node = node[input_str[cursor]]
-                cursor += 1
-                if None in node:
-                    match = (cursor, node[None])
+        # [reason] OpenCC 10 萬詞庫優先作為確定性基準
+        baseline_converted = list(self.opencc.convert(input_str))
+        if len(baseline_converted) != len(input_str):
+            return "".join(baseline_converted)
 
-            if match:
-                end, target = match
-                matches.append((index, end, target))
-                index = end
-            else:
-                index += 1
+        batches = self._split_into_batches(input_str)
+        confident_choices = {}
 
         half_overlap = self.config.overlap_size // 2
+        total_batches = len(batches)
+        start_time = time.time()
         for batch_id, batch_text in enumerate(batches):
+            if progress_state and progress_state.get("total", 0) > 0:
+                current_chars = progress_state.get("processed", 0) + min(len(input_str), (batch_id + 1) * self.config.batch_size)
+                total_c = progress_state["total"]
+                # [reason] 進度由呼叫端建立的 rich Progress 任務呈現（與其他階段同一 console）
+                if progress_state.get("progress") is not None:
+                    progress_state["progress"].update(progress_state["task"], completed=current_chars)
+            elif total_batches > 1 and not progress_state:
+                # 無 Progress 環境（非主流程呼叫）：僅 verbose 顯示批次資訊
+                debug(f"[簡轉繁] 批次 {batch_id + 1}/{total_batches} 完成")
+
             batch_start = batch_id * self.config.batch_size
             if batch_id:
                 batch_start -= self.config.overlap_size
-            predictions, converted_text = self._process_batch(batch_text)
+
             left_trim = half_overlap if batch_id else 0
             right_trim = half_overlap if batch_id != len(batches) - 1 else 0
-            retained = converted_text[left_trim:len(converted_text) - right_trim or None]
-            converted_batches.append(retained)
+
+            # [reason] 提速跳過：若保留區間內無任何多義字，跳過 BERT 模型推論
+            retained_text = batch_text[left_trim:len(batch_text) - right_trim or None]
+            if not any(len(sc_dict.get(c, ())) > 1 for c in retained_text):
+                continue
+
+            predictions, converted_text = self._process_batch(batch_text)
 
             prediction_index = 0
             for local_index, character in enumerate(batch_text):
@@ -95,24 +142,18 @@ class ContextAwareChineseConverter(ChineseConverter):
                 if left_trim <= local_index < len(batch_text) - right_trim:
                     confident_choices[batch_start + local_index] = prediction[0]
 
-        converted = list("".join(converted_batches))
-        if len(converted) != len(input_str):
-            raise ValueError("BertCC 批次轉換未保留原文字數")
+        if total_batches > 1 and not progress_state:
+            elapsed = time.time() - start_time
+            debug(f"[簡轉繁] 全部 {total_batches} 批次完成，耗時 {elapsed:.2f} 秒")
 
-        for start, end, target in matches:
-            for offset, target_char in enumerate(target):
-                position = start + offset
-                source_char = input_str[position]
-                selected = confident_choices.get(position)
-                # [reason] 高信心模型結果優先；詞典只補低信心的多義字判斷。
-                if (
-                    source_char != target_char
-                    and selected is not None
-                    and selected[1] >= 0.9
-                    and selected[0] != target_char
-                ):
-                    continue
-                converted[position] = target_char
+        # [reason] 融合 OpenCC 與 BERT：以 OpenCC 為基底，僅在 BERT 具備高信心 (>= 0.92) 時進行真多義字語意微調
+        converted = baseline_converted
+        for position, prediction in confident_choices.items():
+            if position >= len(converted):
+                continue
+            pred_char, confidence = prediction
+            if confidence >= 0.92 and pred_char != converted[position]:
+                converted[position] = pred_char
 
         return "".join(converted)
 
@@ -126,9 +167,19 @@ class ContextAwareChineseConverter(ChineseConverter):
         if len(mask_positions) != len(candidates_list):
             raise ValueError("BertCC 遮罩數量與候選字數量不符")
 
-        with torch.no_grad():
-            outputs = self.model(**inputs)
-            all_predictions = outputs.logits[0, mask_positions]
+        # [reason] 支援 GPU 推論，若遭遇顯存不足 (OOM) 則清空快取並降級執行保底
+        try:
+            with torch.inference_mode():
+                outputs = self.model(**inputs)
+                all_predictions = outputs.logits[0, mask_positions]
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()
+            cpu_inputs = {k: v.cpu() for k, v in inputs.items()}
+            self.model.cpu()
+            with torch.inference_mode():
+                outputs = self.model(**cpu_inputs)
+                all_predictions = outputs.logits[0, mask_positions.cpu()]
+            self.model.to(self.device)
 
         for index, candidates in enumerate(candidates_list):
             if not candidates:
@@ -161,7 +212,7 @@ class ContextAwareChineseConverter(ChineseConverter):
                     else candidates_list[index + 1][0]
                 )
                 if key in scp_set:
-                    with torch.no_grad():
+                    with torch.inference_mode():
                         outputs = self.model(**inputs)
                     all_predictions = outputs.logits[0, mask_positions]
 
@@ -176,7 +227,7 @@ class ContextAwareChineseConverter(ChineseConverter):
         return results, converted
 
 
-def convert_markdown_text(content, converter):
+def convert_markdown_text(content, converter, progress_state=None):
     """轉換 Markdown 文字區塊，保留標題標記與程式碼區塊。"""
     output = []
     block_lines = []
@@ -187,7 +238,12 @@ def convert_markdown_text(content, converter):
         if not block_lines:
             return
         source = "\n".join(block_lines)
-        converted_lines = converter.convert(source).split("\n")
+        if progress_state is not None:
+            converted_text = converter.convert(source, progress_state=progress_state)
+            progress_state["processed"] += len(source)
+        else:
+            converted_text = converter.convert(source)
+        converted_lines = converted_text.split("\n")
         output.extend(prefix + line for prefix, line in zip(prefixes, converted_lines))
         block_lines.clear()
         prefixes.clear()
@@ -205,6 +261,7 @@ def convert_markdown_text(content, converter):
             block_lines.append(heading.group(2) if heading else line)
 
     flush_text_block()
+
     return "\n".join(output)
 
 def get_article_number(filename):
@@ -399,12 +456,16 @@ def process_markdown_headings(content, article_num):
     
     return '\n'.join(processed_lines)
 
-def merge_markdown_files(files):
-    """合併所有 Markdown 檔案內容"""
+def merge_markdown_files(files, progress=None, task=None):
+    """合併所有 Markdown 檔案內容（progress/task：外部 rich Progress 呈現讀取進度）"""
     merged_content = []
+    total = len(files)
     
     for i, file in enumerate(files):
-        print(f"讀取檔案 [{i+1}/{len(files)}]: {file}")
+        if progress is not None:
+            progress.update(task, completed=i, description=f"讀取檔案 {i + 1}/{total}")
+        else:
+            debug(f"[讀取檔案] [{i + 1}/{total}] {file}")
         
         try:
             with open(file, 'r', encoding='utf-8') as f:
@@ -426,35 +487,27 @@ def merge_markdown_files(files):
                     merged_content.append('\n\n```{=openxml}\n<w:p><w:r><w:br w:type="page"/></w:r></w:p>\n```\n\n')
         
         except Exception as e:
-            print(f"警告：無法讀取檔案 {file}: {e}")
+            warn(f"無法讀取檔案 {file}: {e}")
             continue
     
+    if progress is not None:
+        progress.update(task, completed=total, description=f"讀取完成 {total} 篇")
+    debug(f"讀取完成：{total} 篇，共 {sum(len(c) for c in merged_content)} 字元")
     return '\n\n'.join(merged_content)
 
 def set_line_spacing(docx_file, line_spacing=1.5):
-    """設定 DOCX 檔案的行距"""
+    """設定 DOCX 檔案的行距（透過修改 Normal 樣式，避免暴力遍歷段落）"""
     try:
-        print(f"設定行距為 {line_spacing}...")
+        debug(f"設定行距為 {line_spacing}...")
         doc = Document(docx_file)
-        
-        # 遍歷所有段落並設定行距
-        for paragraph in doc.paragraphs:
-            paragraph.paragraph_format.line_spacing = line_spacing
-        
-        # 遍歷所有表格中的段落並設定行距
-        for table in doc.tables:
-            for row in table.rows:
-                for cell in row.cells:
-                    for paragraph in cell.paragraphs:
-                        paragraph.paragraph_format.line_spacing = line_spacing
-        
-        # 儲存修改
+        # [reason] 直接設定 Normal 樣式行距，整份文件內文自動繼承，省去遍歷數千段落
+        if 'Normal' in doc.styles:
+            doc.styles['Normal'].paragraph_format.line_spacing = line_spacing
         doc.save(docx_file)
-        print(f"行距設定完成")
+        debug("行距設定完成")
         return True
-        
     except Exception as e:
-        print(f"\n警告：設定行距時發生錯誤: {e}")
+        warn(f"設定行距時發生錯誤: {e}")
         return False
 
 def process_docx_headings(docx_file):
@@ -463,7 +516,7 @@ def process_docx_headings(docx_file):
     保持視覺差異（字體大小、粗體等），但不會成為 PDF 書籤
     """
     try:
-        print("處理標題樣式，確保只有一級標題用於 PDF 書籤...")
+        debug("處理標題樣式，確保只有一級標題用於 PDF 書籤...")
         doc = Document(docx_file)
         
         def get_heading_format(style_name):
@@ -541,12 +594,13 @@ def process_docx_headings(docx_file):
         
         # 儲存修改
         doc.save(docx_file)
-        print("標題樣式處理完成")
+        debug("標題樣式處理完成")
         return True
         
     except Exception as e:
-        print(f"\n警告：處理標題樣式時發生錯誤: {e}")
-        traceback.print_exc()
+        warn(f"處理標題樣式時發生錯誤: {e}")
+        if VERBOSE:
+            console.print_exception()
         return False
 
 def convert_to_docx(markdown_content, output_file):
@@ -559,10 +613,10 @@ def convert_to_docx(markdown_content, output_file):
         try:
             pypandoc.get_pandoc_version()
         except OSError:
-            print("未檢測到 Pandoc，正在下載並安裝...")
+            info("未檢測到 Pandoc，正在下載並安裝...")
             pypandoc.download_pandoc()
         
-        print(f"\n開始轉換為 DOCX 格式...")
+        debug("開始轉換為 DOCX 格式...")
         
         # 先將內容寫入臨時 Markdown 檔案，避免編碼問題
         with open(temp_md, 'w', encoding='utf-8') as f:
@@ -599,8 +653,8 @@ def convert_to_docx(markdown_content, output_file):
 
         os.replace(temp_docx, output_file)
         
-        print(f"\n成功生成 DOCX 檔案：{output_file}")
-        print(f"檔案大小：{os.path.getsize(output_file) / 1024:.2f} KB")
+        ok(f"成功生成 DOCX 檔案：{output_file}")
+        debug(f"檔案大小：{os.path.getsize(output_file) / 1024:.2f} KB")
         
         # 設定行距為 1.5
         set_line_spacing(output_file, 1.5)
@@ -611,33 +665,56 @@ def convert_to_docx(markdown_content, output_file):
         return True
         
     except Exception as e:
-        print(f"\n錯誤：轉換過程發生錯誤: {e}")
+        err(f"轉換過程發生錯誤: {e}")
         return False
     finally:
         for temporary_file in (temp_md, temp_docx):
             if os.path.exists(temporary_file):
                 os.remove(temporary_file)
 
-def convert_docx_to_pdf(docx_file):
+def convert_docx_to_pdf(docx_file, word_app=None):
     """將 DOCX 檔案轉換為 PDF，並確保產生書籤(目錄)"""
+    doc = None
+    own_word = False
+    word = word_app
     try:
         import win32com.client
         import pythoncom
         
         abs_docx = os.path.abspath(docx_file)
-        pdf_file = abs_docx.replace('.docx', '.pdf')
-        print(f"\n開始轉換為 PDF 格式：{os.path.basename(pdf_file)}")
+        pdf_file = f"{os.path.splitext(abs_docx)[0]}.pdf"
+        debug(f"開始轉換為 PDF 格式：{os.path.basename(pdf_file)}")
         
-        # 初始化 COM
-        pythoncom.CoInitialize()
-        
-        # 啟動 Word
-        word = win32com.client.Dispatch('Word.Application')
-        word.Visible = False
-        word.DisplayAlerts = 0
+        if word is None:
+            own_word = True
+            pythoncom.CoInitialize()
+            word = win32com.client.DispatchEx('Word.Application')
+            word.Visible = False
+            word.DisplayAlerts = 0
+            word.ScreenUpdating = False
+            try:
+                # [reason] 關閉拼字與語法檢查，避免開啟長文本時後台卡頓
+                word.Options.CheckSpellingAsYouType = False
+                word.Options.CheckGrammarAsYouType = False
+                word.Options.Pagination = False
+            except Exception:
+                pass
         
         # 開啟文檔
         doc = word.Documents.Open(abs_docx, ReadOnly=True)
+        
+        # 記下自有 Word 實例的 PID，供結束時直接終結（見 main() finally）
+        if not _WORD_PID:
+            try:
+                import ctypes
+                import ctypes.wintypes
+                _pid = ctypes.wintypes.DWORD()
+                ctypes.windll.user32.GetWindowThreadProcessId(
+                    doc.ActiveWindow.Hwnd, ctypes.byref(_pid))
+                if _pid.value:
+                    _WORD_PID.append(_pid.value)
+            except Exception:
+                pass
         
         # 參數定義 (來自 Word VBA)
         # WdExportFormat 17 = wdExportFormatPDF
@@ -647,115 +724,231 @@ def convert_docx_to_pdf(docx_file):
             OutputFileName=pdf_file,
             ExportFormat=17,
             OpenAfterExport=False,
-            OptimizeFor=0,  # wdExportOptimizeForPrint
+            OptimizeFor=0,  # wdExportOptimizeForPrint (維持高清晰與完整目錄書籤)
             CreateBookmarks=1  # wdExportCreateHeadingBookmarks
         )
         
         doc.Close(SaveChanges=False)
-        word.Quit()
-        pythoncom.CoUninitialize()
+        doc = None
         
-        print(f"成功生成 PDF 檔案：{os.path.basename(pdf_file)}")
-        print(f"檔案大小：{os.path.getsize(pdf_file) / 1024:.2f} KB")
+        if own_word:
+            try:
+                word.NormalTemplate.Saved = True
+            except Exception:
+                pass
+            word.Quit()
+            word = None
+            pythoncom.CoUninitialize()
+        
+        # 等待檔案完全寫入落盤 (最長 10 秒，0.1s 輪詢立返)
+        with console.status("等待 PDF 寫入...", spinner="dots"):
+            timeout = 10
+            start_time = time.time()
+            while True:
+                if os.path.exists(pdf_file) and os.path.getsize(pdf_file) > 0:
+                    break
+                if time.time() - start_time > timeout:
+                    raise TimeoutError(f"PDF 生成逾時：{pdf_file}")
+                time.sleep(0.1)
+        
+        ok(f"成功生成 PDF 檔案：{os.path.basename(pdf_file)}")
+        debug(f"檔案大小：{os.path.getsize(pdf_file) / 1024:.2f} KB")
         
         return True
         
     except Exception as e:
-        print(f"\n警告：轉換 PDF 時發生錯誤: {e}")
-        traceback.print_exc()
+        warn(f"轉換 PDF 時發生錯誤: {e}")
+        if VERBOSE:
+            console.print_exception()
         
-        # 如果發生例外，嘗試釋放資源
-        try:
-            doc.Close(SaveChanges=False)
-        except:
-            pass
-        try:
-            word.Quit()
-        except:
-            pass
-        try:
-            pythoncom.CoUninitialize()
-        except:
-            pass
+        if doc is not None:
+            try:
+                doc.Close(SaveChanges=False)
+            except Exception:
+                pass
+        if own_word and word is not None:
+            try:
+                word.Quit()
+            except Exception:
+                pass
+            try:
+                pythoncom.CoUninitialize()
+            except Exception:
+                pass
             
         return False
 
 def main():
     """主程式"""
-    print("=" * 60)
-    print("Markdown 轉 DOCX/PDF 合併轉換工具")
-    print("=" * 60)
+    banner("Markdown 轉 DOCX/PDF 合併轉換工具")
     
     # 1. 收集 Markdown 檔案並按書名分組
-    print("\n步驟 1: 收集 Markdown 檔案...")
+    info("步驟 1: 收集 Markdown 檔案...")
     books = collect_markdown_files_by_book()
     
     if not books:
-        print("錯誤：未找到任何符合 書名_數字.md 格式的 Markdown 檔案")
+        err("未找到任何符合 書名_數字.md 格式的 Markdown 檔案")
         return 1
 
-    try:
-        print("載入上下文式簡轉繁模型...")
-        context_converter = ContextAwareChineseConverter(ConversionConfig())
-    except Exception as e:
-        print(f"錯誤：無法載入簡轉繁模型：{e}")
-        return 1
+    enable_traditional = os.getenv("CONVERT_TO_TRADITIONAL", "1").strip().lower() not in ("0", "false", "no", "n")
+    context_converter = None
+    if enable_traditional:
+        try:
+            info("載入上下文式簡轉繁模型...")
+            context_converter = ContextAwareChineseConverter(ConversionConfig())
+        except Exception as e:
+            err(f"無法載入簡轉繁模型：{e}")
+            return 1
+    else:
+        info("依設定跳過簡轉繁模型載入，保留原文。")
     
-    print(f"\n找到 {len(books)} 本書，共 {sum(len(files) for files in books.values())} 個檔案：")
+    info(f"找到 {len(books)} 本書，共 {sum(len(files) for files in books.values())} 個檔案：")
     for book_name, files in books.items():
-        print(f"\n【{book_name}】：{len(files)} 篇")
+        console.print(f"\n[bold]【{book_name}】：{len(files)} 篇[/bold]")
         for i, file in enumerate(files, 1):
             article_num = get_article_number(file)
-            print(f"  {i}. {file} (第 {article_num} 篇)")
+            debug(f"  {i}. {file} (第 {article_num} 篇)")
     
+    # 預先初始化共用 Word 實例
+    shared_word = None
+    try:
+        import win32com.client
+        import pythoncom
+        pythoncom.CoInitialize()
+        shared_word = win32com.client.DispatchEx('Word.Application')
+        shared_word.Visible = False
+        shared_word.DisplayAlerts = 0
+        shared_word.ScreenUpdating = False
+        try:
+            shared_word.Options.CheckSpellingAsYouType = False
+            shared_word.Options.CheckGrammarAsYouType = False
+            shared_word.Options.Pagination = False
+        except Exception:
+            pass
+    except Exception:
+        shared_word = None
+
     # 2. 處理每本書
-    print("\n" + "=" * 60)
+    plain()
+    banner("開始逐書轉換")
     success_count = 0
     fail_count = 0
     
-    for book_idx, (book_name, files) in enumerate(books.items(), 1):
-        print(f"\n[{book_idx}/{len(books)}] 處理：{book_name}")
-        print("-" * 60)
-        
-        # 合併檔案內容
-        print(f"步驟 2: 合併 {len(files)} 個 Markdown 檔案...")
-        merged_content = merge_markdown_files(files)
-        
-        if not merged_content:
-            print(f"警告：無法讀取 {book_name} 的內容")
-            fail_count += 1
-            continue
-        
-        print(f"合併完成，總字數：{len(merged_content)} 字元")
-        
-        try:
-            merged_content = convert_markdown_text(merged_content, context_converter)
-            traditional_book_name = context_converter.convert(book_name)
-        except Exception as e:
-            print(f"錯誤：簡轉繁失敗：{e}")
-            fail_count += 1
-            continue
+    try:
+        progress = Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+            console=console,
+        )
+        with progress:
+            for book_idx, (book_name, files) in enumerate(books.items(), 1):
+                task = progress.add_task(f"[cyan]{book_name}[/cyan]", total=4)
+                debug(f"[{book_idx}/{len(books)}] 處理：{book_name}")
 
-        # 轉換為 DOCX
-        print("步驟 3: 轉換為 DOCX 格式...")
-        output_file = f"{traditional_book_name.replace('_', ' ')}.docx"
-        
-        if convert_to_docx(merged_content, output_file):
-            # PDF 由已轉繁的 .docx 產生
-            print("步驟 4: 轉換為 PDF 格式...")
-            convert_docx_to_pdf(output_file)  # PDF 轉換失敗不影響整體成功狀態
-            success_count += 1
-        else:
-            fail_count += 1
+                # 合併檔案內容
+                progress.update(task, description=f"[cyan]{book_name}[/cyan] 合併中")
+                merge_task = progress.add_task("讀取檔案", total=len(files))
+                merged_content = merge_markdown_files(files, progress=progress, task=merge_task)
+                progress.remove_task(merge_task)
+                progress.advance(task)
+
+                if not merged_content:
+                    progress.update(task, description=f"[red]✘ {book_name} 無法讀取[/red]")
+                    warn(f"無法讀取 {book_name} 的內容")
+                    fail_count += 1
+                    continue
+
+                debug(f"合併完成，總字數：{len(merged_content)} 字元")
+
+                if enable_traditional and context_converter:
+                    progress.update(task, description=f"[cyan]{book_name}[/cyan] 簡轉繁中")
+                    s2t_task = progress.add_task("簡轉繁", total=len(merged_content))
+                    try:
+                        t_trans_start = time.time()
+                        progress_state = {
+                            "total": len(merged_content), "processed": 0,
+                            "progress": progress, "task": s2t_task,
+                        }
+                        merged_content = convert_markdown_text(merged_content, context_converter, progress_state)
+                        final_book_name = context_converter.convert(book_name)
+                        debug(f"步驟 3 完成，簡轉繁耗時：{time.time() - t_trans_start:.2f} 秒")
+                    except Exception as e:
+                        progress.update(task, description=f"[red]✘ {book_name} 簡轉繁失敗[/red]")
+                        err(f"簡轉繁失敗：{e}")
+                        fail_count += 1
+                        continue
+                    finally:
+                        progress.remove_task(s2t_task)
+                    progress.advance(task)
+                else:
+                    final_book_name = book_name
+                    progress.advance(task)
+
+                # 轉換為 DOCX
+                progress.update(task, description=f"[cyan]{book_name}[/cyan] 轉換 DOCX 中")
+                debug("步驟 4: 轉換為 DOCX 格式...")
+                output_file = f"{final_book_name.replace('_', ' ')}.docx"
+
+                if convert_to_docx(merged_content, output_file):
+                    progress.advance(task)
+                    # PDF 由已轉繁的 .docx 產生
+                    progress.update(task, description=f"[cyan]{book_name}[/cyan] 轉換 PDF 中")
+                    debug("步驟 5: 轉換為 PDF 格式...")
+                    convert_docx_to_pdf(output_file, word_app=shared_word)
+                    progress.advance(task)
+                    progress.update(task, description=f"[green]✔ {book_name} 完成[/green]")
+                    success_count += 1
+                else:
+                    progress.update(task, description=f"[red]✘ {book_name} DOCX 轉換失敗[/red]")
+                    fail_count += 1
+    finally:
+        if _WORD_PID:
+            # [reason] Word 收到 Quit 後仍需 2~25 秒收尾，期間 COM RPC 通道執行緒會拖
+            # 住本程序無法終結；此時 Word 已閒置（doc 已 Close），直接終結毫秒級完成
+            import ctypes
+            _h = ctypes.windll.kernel32.OpenProcess(0x0001, 0, _WORD_PID[0])
+            if _h:
+                try:
+                    ctypes.windll.kernel32.TerminateProcess(_h, 1)
+                finally:
+                    ctypes.windll.kernel32.CloseHandle(_h)
+        elif shared_word is not None:
+            # PID 取不到時的備援：優雅關閉（回到等待 Word 退場的舊路徑）
+            try:
+                shared_word.NormalTemplate.Saved = True
+            except Exception:
+                pass
+            try:
+                shared_word.Quit()
+            except Exception:
+                pass
+        # [reason] COM proxy 一律不解構（見 _KEEPALIVE 註解）；程序由 __main__ 的
+        # TerminateProcess 結束，改由 OS 直接回收
     
     # 總結
-    print("\n" + "=" * 60)
-    print("轉換完成！")
-    print(f"成功：{success_count} 本，失敗：{fail_count} 本")
-    print("\n已生成 DOCX 和 PDF 檔案")
-    print("=" * 60)
+    plain()
+    banner("轉換完成")
+    if fail_count:
+        err(f"成功：{success_count} 本，失敗：{fail_count} 本")
+    else:
+        ok(f"成功：{success_count} 本，失敗：{fail_count} 本")
+    plain("已生成 DOCX 和 PDF 檔案")
+    _KEEPALIVE.extend((shared_word, context_converter))
     
     return 0 if fail_count == 0 else 1
 
 if __name__ == '__main__':
-    sys.exit(main())
+    _code = main()
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    # [reason] 同 main.py：跳過 interpreter 收尾對 COM proxy 的解構與 ole32 rundown，
+    # 由 OS 直接終結程序（Word 已於 main() finally 內終結）
+    import ctypes
+    ctypes.windll.kernel32.TerminateProcess(
+        ctypes.windll.kernel32.GetCurrentProcess(), _code)

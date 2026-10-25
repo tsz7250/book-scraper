@@ -1,0 +1,9 @@
+{
+    "default_mode": "2",
+    "default_crawl_multi_volume": "n",
+    "convert_to_traditional": true,
+    "automation_mode": "1",
+    "crawler_concurrency": 3,
+    "verbose_mode": false,
+    "gpu_inference_batch_size": "auto"
+}

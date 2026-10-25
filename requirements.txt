@@ -5,3 +5,6 @@ python-docx>=1.0.0
 docx2pdf>=0.1.8
 pywin32>=311
 bertcc==0.1.0
+opencc>=1.1.9
+rich>=13.7.0
+questionary>=2.0.1
