@@ -2,6 +2,8 @@
 
 針對 ezoe.work 抓取文章，並輸出為格式化的 DOCX 與 PDF。
 
+![User Interface](assets/screenshots/main.png)
+
 ## 功能摘要
 
 - **批次爬取**：從 `urls.txt` 或指定 txt 檔案讀取 URL，每篇產生 `書名_篇數.md`
