@@ -1,6 +1,6 @@
 # 書報爬蟲
 
-針對 ezoe.work 抓取文章，並輸出為格式化的 DOCX 與 PDF。
+針對書報網站抓取文章，並輸出為格式化的 DOCX 與 PDF。
 
 ![User Interface](assets/screenshots/main.png)
 
@@ -83,6 +83,7 @@ pip install -r requirements.txt
 
 ## 注意事項
 
+- **著作權**：本工具僅供個人備份自己已可合法閱覽的內容，內容著作權屬原權利人；請自行確認網站授權條款，輸出檔案請勿散布或公開分享。
 - **首次模型下載**：BertCC 首次載入時會從 Hugging Face 下載約 400 MB 的 `bert-base-chinese` 權重；安裝 PyTorch 也會增加約 124 MB 套件，下載後可離線執行簡轉繁。
 - **簡轉繁限制**：新同文堂詞典只套用字形對應，不採用地區用詞改寫；BertCC 仍可能判錯，須以實文檢查重要輸出。詞典授權與來源見 `data/TONGWEN_LICENSE.txt`。
 - **PDF**：需在 **Windows** 上且已安裝 Microsoft Word；macOS/Linux 會略過 PDF 輸出，簡轉繁仍可執行。
