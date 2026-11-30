@@ -1,0 +1,14 @@
+.venv/
+.git/
+.opencode/
+.impeccable/
+.codegraph/
+__pycache__/
+assets/
+*.docx
+*.pdf
+*.md
+urls.txt
+start.bat
+config.json
+webapp/Dockerfile

@@ -3,3 +3,7 @@ __pycache__/
 
 *.docx
 *.pdf
+/.impeccable
+/.opencode
+PRODUCT.md
+DESIGN.md

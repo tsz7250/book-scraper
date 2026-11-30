@@ -1,0 +1,3 @@
+pandoc
+libreoffice-writer
+fonts-noto-cjk

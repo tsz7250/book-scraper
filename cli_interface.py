@@ -51,12 +51,17 @@ def save_config(config):
         return False
 
 def parse_range(range_str):
-    """解析區間字串，如 '1-10'。若輸入不符則拋出 ValueError"""
-    match = re.match(r'^\s*(\d+)\s*-\s*(\d+)\s*$', range_str)
-    if not match:
-        raise ValueError("格式錯誤，請依照 '起始-結束' 格式輸入（例如: 1-10）")
-    start = int(match.group(1))
-    end = int(match.group(2))
+    """解析區間字串，如 '1-10' 或單一數字 '1'。若輸入不符則拋出 ValueError"""
+    s = range_str.strip()
+    single = re.match(r'^(\d+)$', s)
+    if single:
+        start = end = int(single.group(1))
+    else:
+        match = re.match(r'^(\d+)\s*-\s*(\d+)$', s)
+        if not match:
+            raise ValueError("格式錯誤，請輸入 '起始-結束' 或單一數字（例如: 1-10 或 1）")
+        start = int(match.group(1))
+        end = int(match.group(2))
     if start > end or start < 1:
         raise ValueError("區間數值不合法（起始需 >= 1 且 <= 結束）")
     return start, end
@@ -75,7 +80,7 @@ def prompt_range_with_default(prompt_msg, default_range=None, allow_apply_all=Fa
     if allow_apply_all:
         hint_parts.append(apply_all_hint)
     
-    hint_text = f" ({'，'.join(hint_parts)})" if hint_parts else " (格式: 起始-結束，例如 1-10)"
+    hint_text = f" ({'，'.join(hint_parts)})" if hint_parts else " (格式: 起始-結束 或單一數字，例如 1-10 或 1)"
 
     while True:
         user_input = text(f"{prompt_msg}{hint_text}")
@@ -108,10 +113,10 @@ HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
 }
 
-def detect_single_book_chapters(book_base_url, book_id):
+def detect_single_book_chapters(book_base_url, book_id, session=None):
     """探測單冊書籍的所有章節。回傳 (min_ch, max_ch, all_urls) 或 None"""
     try:
-        resp = requests.get(book_base_url, headers=HEADERS, timeout=10)
+        resp = (session or requests).get(book_base_url, headers=HEADERS, timeout=10)
         resp.encoding = 'utf-8'
         if resp.status_code != 200:
             return None
@@ -135,10 +140,10 @@ def detect_single_book_chapters(book_base_url, book_id):
         pass
     return None
 
-def detect_multi_book_volumes(book_base_url, book_id):
+def detect_multi_book_volumes(book_base_url, book_id, session=None):
     """探測多冊書籍共有哪幾冊。回傳 (min_vol, max_vol, vol_list) 或 None"""
     try:
-        resp = requests.get(book_base_url, headers=HEADERS, timeout=10)
+        resp = (session or requests).get(book_base_url, headers=HEADERS, timeout=10)
         resp.encoding = 'utf-8'
         if resp.status_code != 200:
             return None
@@ -157,10 +162,10 @@ def detect_multi_book_volumes(book_base_url, book_id):
         pass
     return None
 
-def detect_volume_chapters(vol_url, book_id, vol):
+def detect_volume_chapters(vol_url, book_id, vol, session=None):
     """探測某分冊頁面的所有篇章。回傳 (min_ch, max_ch, all_urls) 或 None"""
     try:
-        resp = requests.get(vol_url, headers=HEADERS, timeout=10)
+        resp = (session or requests).get(vol_url, headers=HEADERS, timeout=10)
         resp.encoding = 'utf-8'
         if resp.status_code != 200:
             return None
@@ -184,6 +189,25 @@ def detect_volume_chapters(vol_url, book_id, vol):
         pass
     return None
 
+def is_volume_page(url, book_id, vol, session=None):
+    """判斷二級網址（書號-冊.html）頁面是否為多冊書的分冊頁。
+
+    頁內含三級連結（書號-冊-篇.html）即為分冊頁，回傳 True，否則 False。
+    頁面請求失敗時拋 requests.RequestException，由呼叫端決定失敗語意，
+    不與「頁內無三級連結」混同。每個二級網址的探測固定多這一次請求
+    （真正的單冊書也是）。
+    """
+    resp = (session or requests).get(url, headers=HEADERS, timeout=10)
+    resp.encoding = 'utf-8'
+    resp.raise_for_status()
+    soup = BeautifulSoup(resp.text, 'html.parser')
+    pattern = rf'/{book_id}-{vol}-(\d+)\.html$'
+    for a in soup.find_all('a', href=True):
+        full_url = urllib.parse.urljoin(url, a['href'].strip())
+        if re.search(pattern, full_url):
+            return True
+    return False
+
 # ==================== 互動設定處理 ====================
 
 def process_single_book(url, config, force_auto=False, is_last_book=False):
@@ -205,10 +229,24 @@ def process_single_book(url, config, force_auto=False, is_last_book=False):
     def_multi_vol = config.get("default_crawl_multi_volume", "n").lower()
     trigger_apply_all_books = False
 
+    base_prefix = book_id = current_vol = None
     if m_multi:
         base_prefix = m_multi.group(1)
         book_id = m_multi.group(2)
         current_vol = int(m_multi.group(3))
+    elif m_single:
+        base_prefix = m_single.group(1)
+        book_id = m_single.group(2)
+        # 二級網址可能是多冊書的分冊頁：頁內含三級連結（書號-冊-篇）即為分冊
+        try:
+            vol_page = is_volume_page(url, int(book_id), int(m_single.group(3)))
+        except requests.RequestException:
+            warn(f"分冊頁探測失敗：{url}，跳過。")
+            return [], False
+        if vol_page:
+            current_vol = int(m_single.group(3))
+
+    if current_vol is not None:
         book_base_url = f"{base_prefix}.html"
 
         info(f"書號: {book_id} (偵測為多冊結構)")
@@ -317,8 +355,6 @@ def process_single_book(url, config, force_auto=False, is_last_book=False):
 
     else:
         # 單冊結構
-        base_prefix = m_single.group(1)
-        book_id = m_single.group(2)
         book_base_url = f"{base_prefix}.html"
 
         info(f"書號: {book_id} (偵測為單冊結構)")

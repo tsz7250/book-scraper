@@ -1,90 +1,117 @@
 # 書報爬蟲
 
-針對書報網站抓取文章，並輸出為格式化的 DOCX 與 PDF。
+針對書報網站抓取文章，提供語境式簡轉繁並輸出統一思源宋體的 DOCX 與含書籤 PDF，同時支援免安裝網頁版與本機桌面 CLI 版。
 
-![User Interface](assets/screenshots/main.png)
+## 網頁版（免安裝）
 
-## 功能摘要
+公開線上版：https://huggingface.co/spaces/Tsz7250/book-scraper
 
-- **批次爬取**：從 `urls.txt` 或指定 txt 檔案讀取 URL，每篇產生 `書名_篇數.md`
-- **合併轉換**：依書名合併多篇 Markdown，轉成一本 DOCX（可設定行距、標題樣式）
-- **簡轉繁**：使用新同文堂通用詞典修正已知多義詞，再由 BertCC 依語境選擇其餘繁體字形
-- **PDF**：Windows 上可用 Microsoft Word 將 DOCX 轉成 PDF；其他平台會略過 PDF
-- **一鍵流程**：執行 `main.py` 可依序完成「爬取 → 轉 DOCX/PDF → 刪除中間 Markdown」
+![網頁版介面](assets/screenshots/web.png)
 
-## 環境需求
+### 操作流程
+
+網頁版採三步分頁切換，依流程自動跳頁並鎖定防呆：
+
+1. **01 貼上網址**：貼上書籍首頁、二級分冊頁（如 `4063-1.html`）或任一章網址（可多行一次多書），勾選是否「簡轉繁」與「輸出 PDF」，點「探測目錄」。
+2. **02 設定範圍**：以繁體中文顯示書名；區間支援 `起始-結束`（如 `1-5`）、單一數字（如 `1`）或留空代表全部。多冊書請先確認「冊數區間」並按「套用冊數」展開所選冊篇數網格後再點「開始轉檔」；單冊書可直接開始轉檔。
+3. **03 轉檔與下載**：顯示本次選取冊摘要與五階段文字進度（爬取 → 合併 → 簡轉繁 → DOCX → PDF）；完成後提供「打包下載 ZIP」與「單獨下載各冊」——點 `.docx` 直接下載，點 `.pdf` 可先在頁內逐頁預覽再下載。
+
+> 免費公開站閒置後首次開啟需等待喚醒，任務逐一排隊處理；下載檔（ZIP 與各冊檔案）保留 1 小時，過期需重新轉檔，已下載至裝置的檔案不受影響。
+
+## 核心功能
+
+- **雙層目錄探測**：自動辨識多冊書籍（書首頁、分冊頁與篇章頁皆可正確偵測）與單冊書籍。
+- **語境式簡轉繁**：以 OpenCC `s2tw` 詞庫為基準，BertCC 依上下文裁定多義字（信心門檻 0.92），並自動剪枝罕見異體字；可關閉保留原文。
+- **統一排版與書籤**：DOCX 與 PDF 統一採用思源宋體（`Noto Serif TC`／`Noto Serif CJK TC`）與 1.5 倍行距，PDF 依 Markdown 標題層級產生目錄書籤。
+- **跨平台 PDF 引擎**：CLI 與網頁版優先共用 LibreOffice 轉 PDF；Windows 未安裝 LibreOffice 時自動退回 Microsoft Word COM。
+
+## 桌面版（CLI）
+
+![桌面版介面](assets/screenshots/main.png)
+
+### 環境需求與安裝
 
 - Python 3.x
-- 依賴套件：`pip install -r requirements.txt`
-- 首次簡轉繁：需連線下載約 400 MB 的 `bert-base-chinese` 模型；下載後可離線轉換
-- 選用：Pandoc（若未安裝，pypandoc 可代為下載）
-- 選用：Windows + Microsoft Word（用於 PDF 輸出）
-
-## 安裝
+- 套件安裝：
 
 ```bash
 pip install -r requirements.txt
 ```
 
-## 使用方式
+- 選用：Pandoc（若未安裝，`pypandoc` 可自動下載）
+- 選用：LibreOffice＋思源宋體（推薦，與網頁版 PDF 排版一致），或 Windows + Microsoft Word（備援用於 PDF 輸出）
 
-1. **一鍵互動介面（推薦）**：
-   在 Windows 上直接雙擊執行 `start.bat`。
-   - **同畫面清屏切換**：各頁面切換自動清屏（`cls`），畫面乾淨整潔不往下堆疊。
-   - **智能區間探測**：自動預抓書籍真實冊數與篇數區間，直接按 Enter 即可採納全區間，免去多餘選單。
-   - **雙層目錄解析**：完美支援多冊書籍（書籍總頁面解析分冊、分冊頁面解析章節篇數）與單冊書籍。
-   - **主選單循環**：任務執行完畢後按 Enter 鍵返回主選單，不會自動關閉視窗。
-   - **偏好設定頁面**：可在選單中自訂並儲存預設值（運作模式、多冊爬取偏好、簡轉繁開關、**自動化程度**）。
-   - **自動化二檔調節**：
-     - `1. 互動確認模式 (預設)`：每步顯示預設值，按 Enter 快速通過或自訂修改；**支援輸入 `A` 一鍵套用後續所有分冊或書籍**。
-     - `2. 全自動一鍵模式`：貼上網址後完全不詢問，自動全選區間並依設定直接開跑。
-   - **多書批次貼上**：支援一次多行貼上多本書首篇網址；**貼上後按 Enter 一次即送出**（不需空行收尾），手動換行請按 `Ctrl+Enter`，任何輸入提示按 `ESC` 中止返回主選單。
-   - **簡轉繁開關**：若關閉簡轉繁，可免載入重型模型直接產出原文 DOCX/PDF，大幅提升速度。
+### 使用方式
 
-2. **手動編輯 URL 列表**：在 `urls.txt` 中每行填入一個文章 URL。例如：
+1. **一鍵互動介面（推薦）**：在 Windows 雙擊執行 `start.bat`。
+   - **同畫面清屏切換**：各畫面自動清屏（`cls`），不往下堆疊。
+   - **智能區間探測**：自動預抓真實冊數與篇數，按 Enter 直接採納；支援 `起始-結束`、單一數字，並可輸入 `A` 一鍵套用後續所有冊或書。
+   - **多書批次貼上**：支援一次多行貼上多書網址，貼上後按 Enter 送出（手動換行按 `Ctrl+Enter`，按 `ESC` 中止返回主選單）。
+   - **偏好設定與自動化**：可儲存預設運作模式、多冊偏好、簡轉繁開關，以及互動確認／全自動兩種模式。
 
-   ```
-   https://ezoe.work/books/3/3061-1.html
-   https://ezoe.work/books/3/3061-2.html
-   ```
+2. **命令列執行**（搭配每行一個網址的 `urls.txt`）：
+   - 完整流程（爬取 → 合併簡轉繁轉 DOCX/PDF → 清理中間 Markdown）：
+     ```bash
+     python main.py
+     ```
+   - 僅爬取（產生 `書名_篇數.md`）：
+     ```bash
+     python scrape_to_markdown.py
+     ```
+     或指定網址清單檔：`python scrape_to_markdown.py 你的網址列表.txt`
+   - 僅轉換（將當前目錄的 `書名_數字.md` 依書名合併轉 DOCX/PDF）：
+     ```bash
+     python convert_md_to_docx.py
+     ```
 
-3. **完整流程**（爬取 → 轉 DOCX/PDF ）：
+## 自行架設網頁版（Docker／本機）
+
+### Docker（推薦）
+
+`Dockerfile` 已包含 Pandoc、LibreOffice、思源中文字型，並於建置期預載簡轉繁模型：
+
+```bash
+docker build -t book-scraper .
+docker run --rm -p 7860:7860 book-scraper
+```
+
+啟動後開啟 `http://localhost:7860`。
+
+### 本機 Python 執行
+
+1. 安裝系統工具：Pandoc、LibreOffice 與中文字型（思源宋體）。
+2. 安裝 CPU 版 PyTorch 與網頁版依賴：
    ```bash
-   python main.py
+   pip install "torch>=2.2" --index-url https://download.pytorch.org/whl/cpu
+   pip install -r webapp/requirements-web.txt
    ```
-   需先存在 `urls.txt`。
-
----
-
-**分開執行**：
-
-- **僅爬取**（只產生 Markdown）：
-  ```bash
-  python scrape_to_markdown.py
-  ```
-  或指定 URL 檔案：`python scrape_to_markdown.py 你的網址列表.txt`
-
-- **僅轉換**（已有 `書名_數字.md` 時，合併並轉 DOCX/PDF）：
-  ```bash
-  python convert_md_to_docx.py
-  ```
-  會掃描當前目錄下符合 `書名_數字.md` 的檔案，按書名分組後各產生一本 DOCX（與可選的 PDF）。
+3. 啟動介面（預設監聽 `7860`）：
+   ```bash
+   python webapp/app.py
+   ```
+4. 離線回歸測試：
+   ```bash
+   python -m unittest discover -s webapp -p "test_*.py"
+   ```
 
 ## 專案檔案說明
 
-| 檔案 | 說明 |
-|------|------|
-| `start.bat` | Windows 一鍵啟動入口，自動調用 Python 前端互動介面 |
-| `cli_interface.py` | 前端互動設定介面，處理多書網址解析、目錄抓取與模式調度 |
-| `scrape_to_markdown.py` | 從網頁抓取內容並轉成 Markdown，可單一 URL 或從 txt 批次處理 |
-| `convert_md_to_docx.py` | 將當前目錄的 `書名_數字.md` 依書名合併，以語境模型簡轉繁後轉成 DOCX，並可選轉 PDF |
-| `main.py` | 一鍵執行：讀取 `urls.txt` 爬取 → 呼叫轉換 → 刪除產生的 Markdown |
-| `urls.txt` | 預設的 URL 列表，每行一個文章網址 |
+| 檔案／目錄 | 說明 |
+|---|---|
+| `start.bat` | Windows 桌面版一鍵啟動入口 |
+| `cli_interface.py` | 桌面版互動設定、網址解析、雙層目錄探測與分冊頁辨識 |
+| `ui.py` | 桌面版終端樣式與互動輸入元件 |
+| `scrape_to_markdown.py` | 網頁文章抓取與 Markdown 輸出（單一 URL 或批次清單） |
+| `convert_md_to_docx.py` | Markdown 合併、語境式簡轉繁、思源宋體 DOCX 格式化與 LibreOffice／Word PDF 轉換 |
+| `main.py` | 桌面版一鍵流程（讀取 `urls.txt` → 爬取 → 轉檔 → 清理中間檔） |
+| `urls.txt` | 命令列模式預設 URL 清單（每行一個網址） |
+| `webapp/` | Gradio 網頁版介面（`app.py`）、流程編排（`pipeline.py`）、依賴與離線測試 |
+| `Dockerfile` / `packages.txt` | 容器建置檔與 Linux 系統依賴（Pandoc、LibreOffice、Noto CJK 字型） |
 
 ## 注意事項
 
 - **著作權**：本工具僅供個人備份自己已可合法閱覽的內容，內容著作權屬原權利人；請自行確認網站授權條款，輸出檔案請勿散布或公開分享。
-- **首次模型下載**：BertCC 首次載入時會從 Hugging Face 下載約 400 MB 的 `bert-base-chinese` 權重；安裝 PyTorch 也會增加約 124 MB 套件，下載後可離線執行簡轉繁。
-- **簡轉繁限制**：新同文堂詞典只套用字形對應，不採用地區用詞改寫；BertCC 仍可能判錯，須以實文檢查重要輸出。詞典授權與來源見 `data/TONGWEN_LICENSE.txt`。
-- **PDF**：需在 **Windows** 上且已安裝 Microsoft Word；macOS/Linux 會略過 PDF 輸出，簡轉繁仍可執行。
-- **pywin32**：僅在 Windows 上且要輸出 PDF 時需要。
+- **首次模型下載**：BertCC 首次載入會從 Hugging Face 下載約 400 MB 的 `bert-base-chinese` 權重，下載後可離線執行簡轉繁。
+- **簡轉繁限制**：轉換以字形對應為主，不套用地區慣用語改寫；BertCC 仍可能偶有誤判，重要輸出建議目視抽檢。
+- **PDF**：優先使用本機 LibreOffice（跨平台皆支援，與網頁版同源）；若未安裝 LibreOffice，Windows 上會自動退回 Microsoft Word COM，其他平台則略過 PDF 輸出。
+- **pywin32**：僅在 Windows 未安裝 LibreOffice、需退回 Microsoft Word COM 輸出 PDF 時需要。

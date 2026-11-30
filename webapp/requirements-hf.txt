@@ -1,0 +1,15 @@
+# HF 安裝時只掛載根目錄 requirements.txt，不能引用尚未複製的巢狀檔案。
+gradio==5.50.0
+requests>=2.32.0
+beautifulsoup4>=4.12.0
+lxml>=5.0
+pypandoc>=1.16.0
+python-docx>=1.0.0
+spaces==0.52.1
+torch==2.13.0
+transformers==5.24.1
+bertcc==0.1.0
+opencc>=1.1.9
+rich>=13.7.0
+questionary>=2.0.1
+prompt_toolkit>=3.0

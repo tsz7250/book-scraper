@@ -10,12 +10,18 @@ import re
 import glob
 import sys
 import json
+import shutil
 import subprocess
+import tempfile
 import time
+from functools import lru_cache
+from pathlib import Path
 import pypandoc
 from docx import Document
+from docx.enum.style import WD_STYLE_TYPE
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 from docx.shared import Pt
-from docx2pdf import convert as docx2pdf_convert
 import torch
 import torch.nn.functional as F
 import bertcc.utils.constants
@@ -49,10 +55,8 @@ class ContextAwareChineseConverter(ChineseConverter):
         """載入本地快取 BERT 模型，優先使用 GPU (CUDA)，若無 GPU 則以 CPU 動態量化加速。"""
         from transformers import AutoTokenizer, AutoModelForMaskedLM
 
-        # [reason] 優先使用 GPU (CUDA)；若無則自動降級為 CPU
-        device = torch.device(
-            "cuda" if torch.cuda.is_available() and torch.cuda.device_count() > 0 else "cpu"
-        )
+        # ConversionConfig 預設自動選裝置；明確指定時須尊重它，供 ZeroGPU 啟動載入。
+        device = torch.device(self.config.device)
         self.device = device
         device_name = ""
         if device.type == "cuda":
@@ -157,6 +161,15 @@ class ContextAwareChineseConverter(ChineseConverter):
 
         return "".join(converted)
 
+    def convert_many(self, texts, progress_state=None):
+        """依序轉換多個文字區塊；progress_state 的 processed 由本方法累加。"""
+        converted = []
+        for text in texts:
+            converted.append(self.convert(text, progress_state=progress_state))
+            if progress_state is not None:
+                progress_state["processed"] += len(text)
+        return converted
+
     def _get_predictions(self, text, candidates_list, prefix_len):
         results = []
         inputs = self.tokenizer(text, return_tensors="pt")
@@ -228,33 +241,29 @@ class ContextAwareChineseConverter(ChineseConverter):
 
 
 def convert_markdown_text(content, converter, progress_state=None):
-    """轉換 Markdown 文字區塊，保留標題標記與程式碼區塊。"""
-    output = []
-    block_lines = []
+    """轉換 Markdown 文字區塊，保留標題標記與程式碼區塊。
+    文字區塊交給 converter.convert_many 批次轉換（HF 上一次 GPU 配置可轉多塊）。"""
+    blocks: list[tuple[list, str]] = []  # (每行前綴, 區塊原文)
+    pieces: list = []  # 直通行字串或區塊在 blocks 的索引
     prefixes = []
+    block_lines = []
     in_code_block = False
 
     def flush_text_block():
         if not block_lines:
             return
-        source = "\n".join(block_lines)
-        if progress_state is not None:
-            converted_text = converter.convert(source, progress_state=progress_state)
-            progress_state["processed"] += len(source)
-        else:
-            converted_text = converter.convert(source)
-        converted_lines = converted_text.split("\n")
-        output.extend(prefix + line for prefix, line in zip(prefixes, converted_lines))
+        pieces.append(len(blocks))
+        blocks.append((prefixes[:], "\n".join(block_lines)))
         block_lines.clear()
         prefixes.clear()
 
     for line in content.split("\n"):
         if line.lstrip().startswith("```"):
             flush_text_block()
-            output.append(line)
+            pieces.append(line)
             in_code_block = not in_code_block
         elif in_code_block:
-            output.append(line)
+            pieces.append(line)
         else:
             heading = re.match(r"^(#{1,6}\s+)(.*)$", line)
             prefixes.append(heading.group(1) if heading else "")
@@ -262,6 +271,16 @@ def convert_markdown_text(content, converter, progress_state=None):
 
     flush_text_block()
 
+    converted = converter.convert_many([source for _, source in blocks], progress_state)
+
+    output = []
+    for piece in pieces:
+        if isinstance(piece, int):
+            prefix_list = blocks[piece][0]
+            converted_lines = converted[piece].split("\n")
+            output.extend(prefix + line for prefix, line in zip(prefix_list, converted_lines))
+        else:
+            output.append(piece)
     return "\n".join(output)
 
 def get_article_number(filename):
@@ -495,19 +514,106 @@ def merge_markdown_files(files, progress=None, task=None):
     debug(f"讀取完成：{total} 篇，共 {sum(len(c) for c in merged_content)} 字元")
     return '\n\n'.join(merged_content)
 
-def set_line_spacing(docx_file, line_spacing=1.5):
-    """設定 DOCX 檔案的行距（透過修改 Normal 樣式，避免暴力遍歷段落）"""
+_SERIF_FONT_CANDIDATES = ("Noto Serif CJK TC", "Noto Serif TC")
+_CODE_STYLE_TOKENS = ("code", "verbatim", "preformatted")
+
+
+@lru_cache(maxsize=1)
+def resolve_cjk_serif_font():
+    """跨平台偵測已安裝的思源宋體繁中字型名稱。
+
+    Debian/HF（fonts-noto-cjk）為 'Noto Serif CJK TC'，
+    Windows Google Fonts 版為 'Noto Serif TC'，兩者為同一套思源宋體字形。
+    """
+    if os.name == "nt":
+        try:
+            import winreg
+            installed = set()
+            for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+                try:
+                    with winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts") as key:
+                        idx = 0
+                        while True:
+                            try:
+                                name, _, _ = winreg.EnumValue(key, idx)
+                                idx += 1
+                                installed.add(name.lower())
+                            except OSError:
+                                break
+                except OSError:
+                    continue
+            for candidate in _SERIF_FONT_CANDIDATES:
+                low = candidate.lower()
+                if any(name.startswith(low) for name in installed):
+                    return candidate
+        except Exception:
+            pass
+        return _SERIF_FONT_CANDIDATES[0]
+
+    # Linux / macOS：優先向 fontconfig 確認，避免 macOS 裝 Google Fonts 版時不匹配
     try:
-        debug(f"設定行距為 {line_spacing}...")
+        res = subprocess.run(
+            ["fc-list", ":", "family"],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        if res.returncode == 0 and res.stdout:
+            families = {part.strip() for line in res.stdout.splitlines() for part in line.split(",")}
+            for candidate in _SERIF_FONT_CANDIDATES:
+                if candidate in families:
+                    return candidate
+    except Exception:
+        pass
+    return _SERIF_FONT_CANDIDATES[0]
+
+
+def _get_or_add(parent, tag, prepend=False):
+    child = parent.find(qn(tag))
+    if child is None:
+        child = OxmlElement(tag)
+        if prepend:
+            parent.insert(0, child)
+        else:
+            parent.append(child)
+    return child
+
+
+def _apply_rfonts(rpr, font_name):
+    """將 OOXML rPr 的字型設為 font_name，並移除會覆蓋中文字型的 Theme 屬性。"""
+    rfonts = _get_or_add(rpr, "w:rFonts", prepend=True)
+    for attr in ("w:asciiTheme", "w:hAnsiTheme", "w:eastAsiaTheme", "w:cstheme"):
+        rfonts.attrib.pop(qn(attr), None)
+    for attr in ("w:ascii", "w:hAnsi", "w:eastAsia", "w:cs"):
+        rfonts.set(qn(attr), font_name)
+
+
+def apply_docx_formatting(docx_file, line_spacing=1.5, font_name=None):
+    """單次讀寫同時設定 DOCX 行距與統一思源宋體（含 docDefaults 與標題／內文樣式）。"""
+    try:
+        font = font_name or resolve_cjk_serif_font()
+        debug(f"設定行距 {line_spacing} 與統一字型 {font}...")
         doc = Document(docx_file)
-        # [reason] 直接設定 Normal 樣式行距，整份文件內文自動繼承，省去遍歷數千段落
         if 'Normal' in doc.styles:
             doc.styles['Normal'].paragraph_format.line_spacing = line_spacing
+
+        # 1. styles.xml 的 docDefaults：確保未覆寫字型的段落與編號一律繼承思源宋體
+        doc_defaults = _get_or_add(doc.styles.element, "w:docDefaults", prepend=True)
+        rpr_default = _get_or_add(doc_defaults, "w:rPrDefault", prepend=True)
+        _apply_rfonts(_get_or_add(rpr_default, "w:rPr"), font)
+
+        # 2. 各段落／字元樣式（略過程式碼等寬樣式）：移除 Pandoc 預設 Calibri／Theme 覆寫
+        for style in doc.styles:
+            if style.type not in (WD_STYLE_TYPE.PARAGRAPH, WD_STYLE_TYPE.CHARACTER):
+                continue
+            low_name = (style.name or "").lower()
+            if any(tok in low_name for tok in _CODE_STYLE_TOKENS):
+                continue
+            _apply_rfonts(_get_or_add(style.element, "w:rPr"), font)
+
         doc.save(docx_file)
-        debug("行距設定完成")
+        debug("行距與字型設定完成")
         return True
     except Exception as e:
-        warn(f"設定行距時發生錯誤: {e}")
+        warn(f"設定行距與字型時發生錯誤: {e}")
         return False
 
 def process_docx_headings(docx_file):
@@ -656,8 +762,8 @@ def convert_to_docx(markdown_content, output_file):
         ok(f"成功生成 DOCX 檔案：{output_file}")
         debug(f"檔案大小：{os.path.getsize(output_file) / 1024:.2f} KB")
         
-        # 設定行距為 1.5
-        set_line_spacing(output_file, 1.5)
+        # 設定行距為 1.5 與統一思源宋體
+        apply_docx_formatting(output_file, line_spacing=1.5)
         
         # 處理標題樣式：註解掉此行以保留所有級別的標題作為 PDF 書籤
         # process_docx_headings(output_file)
@@ -672,8 +778,65 @@ def convert_to_docx(markdown_content, output_file):
             if os.path.exists(temporary_file):
                 os.remove(temporary_file)
 
+def find_soffice():
+    """尋找本機 LibreOffice（soffice）執行檔；找不到回傳 None。"""
+    found = shutil.which("soffice")
+    if found:
+        if os.name == "nt" and found.lower().endswith(".com"):
+            exe = os.path.splitext(found)[0] + ".exe"
+            if os.path.isfile(exe):
+                return exe
+        return found
+    if os.name == "nt":
+        for candidate in (
+            r"C:\Program Files\LibreOffice\program\soffice.exe",
+            r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+        ):
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
+def convert_docx_to_pdf_libreoffice(docx_file, outdir=None, *, soffice=None, runner=None):
+    """以 LibreOffice headless 將 DOCX 轉為 PDF（保留標題大綱書籤），CLI 與網頁版共用。
+
+    使用獨立暫存 UserInstallation profile，避免本機開著 LibreOffice 視窗或並發時鎖死。
+    """
+    abs_docx = os.path.abspath(docx_file)
+    target_dir = os.path.abspath(outdir) if outdir else os.path.dirname(abs_docx)
+    cmd_bin = soffice or find_soffice() or "soffice"
+    run = runner or subprocess.run
+    with tempfile.TemporaryDirectory(prefix="lo_profile_") as profile_dir:
+        profile_uri = Path(profile_dir).as_uri()
+        run(
+            [cmd_bin, f"-env:UserInstallation={profile_uri}", "--headless", "--norestore",
+             "--convert-to", "pdf:writer_pdf_Export", "--outdir", target_dir, abs_docx],
+            check=True, timeout=600,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+    pdf_path = os.path.join(target_dir, os.path.splitext(os.path.basename(abs_docx))[0] + ".pdf")
+    if not os.path.isfile(pdf_path) or os.path.getsize(pdf_path) == 0:
+        raise RuntimeError("LibreOffice 未產生有效 PDF")
+    return pdf_path
+
+
 def convert_docx_to_pdf(docx_file, word_app=None):
-    """將 DOCX 檔案轉換為 PDF，並確保產生書籤(目錄)"""
+    """將 DOCX 檔案轉換為 PDF（保留標題書籤）：優先使用 LibreOffice，找不到才退回 Word COM。"""
+    if word_app is None:
+        soffice = find_soffice()
+        if soffice:
+            try:
+                debug(f"使用 LibreOffice 轉換 PDF：{os.path.basename(docx_file)}")
+                pdf_file = convert_docx_to_pdf_libreoffice(docx_file, soffice=soffice)
+                ok(f"成功生成 PDF 檔案：{os.path.basename(pdf_file)}")
+                debug(f"檔案大小：{os.path.getsize(pdf_file) / 1024:.2f} KB")
+                return True
+            except Exception as e:
+                warn(f"LibreOffice 轉換 PDF 時發生錯誤: {e}")
+                if VERBOSE:
+                    console.print_exception()
+                return False
+
     doc = None
     own_word = False
     word = word_app
@@ -809,24 +972,27 @@ def main():
             article_num = get_article_number(file)
             debug(f"  {i}. {file} (第 {article_num} 篇)")
     
-    # 預先初始化共用 Word 實例
+    # 優先使用 LibreOffice（與網頁版一致）；僅在找不到 LibreOffice 時預先啟動 Word COM 備援
     shared_word = None
-    try:
-        import win32com.client
-        import pythoncom
-        pythoncom.CoInitialize()
-        shared_word = win32com.client.DispatchEx('Word.Application')
-        shared_word.Visible = False
-        shared_word.DisplayAlerts = 0
-        shared_word.ScreenUpdating = False
+    if find_soffice():
+        debug("已偵測到 LibreOffice，PDF 轉換將與網頁版採用相同引擎。")
+    else:
         try:
-            shared_word.Options.CheckSpellingAsYouType = False
-            shared_word.Options.CheckGrammarAsYouType = False
-            shared_word.Options.Pagination = False
+            import win32com.client
+            import pythoncom
+            pythoncom.CoInitialize()
+            shared_word = win32com.client.DispatchEx('Word.Application')
+            shared_word.Visible = False
+            shared_word.DisplayAlerts = 0
+            shared_word.ScreenUpdating = False
+            try:
+                shared_word.Options.CheckSpellingAsYouType = False
+                shared_word.Options.CheckGrammarAsYouType = False
+                shared_word.Options.Pagination = False
+            except Exception:
+                pass
         except Exception:
-            pass
-    except Exception:
-        shared_word = None
+            shared_word = None
 
     # 2. 處理每本書
     plain()

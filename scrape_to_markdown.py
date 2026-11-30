@@ -12,9 +12,9 @@ from ui import ok, err, warn, info, plain, debug, console
 # [reason] 全域首頁書名快取，避免三級結構重複請求首頁
 _book_name_cache = {}
 
-def get_default_session():
+def get_default_session(session=None):
     """建立具備瀏覽器偽裝標頭與 429/50x 自動退避重試的 Session"""
-    session = requests.Session()
+    session = session if session is not None else requests.Session()
     session.headers.update({
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
@@ -249,7 +249,7 @@ def extract_article_number_from_url(url):
         return match.group(1)
     return None
 
-def scrape_to_markdown(url, output_file=None, session=None):
+def scrape_to_markdown(url, output_file=None, session=None, output_dir=None):
     """
     從指定網頁抓取內容並轉換為 Markdown 格式
     移除所有超連結及其內部文字，保持原有排版和分段
@@ -257,6 +257,7 @@ def scrape_to_markdown(url, output_file=None, session=None):
     client = session or requests
     debug(f"請求開始：{url}")
     response = client.get(url, timeout=15)
+    response.raise_for_status()
     response.encoding = 'utf-8'
     try:
         soup = BeautifulSoup(response.text, 'lxml')
@@ -282,6 +283,12 @@ def scrape_to_markdown(url, output_file=None, session=None):
         else:
             output_file = "output.md"
     
+    if output_dir is not None:
+        # 網頁輸出只准落在 worker 目錄，來源書名不能形成路徑。
+        if re.search(r'[<>:"/\\|?*\x00-\x1f]', output_file) or output_file in ('.', '..'):
+            raise ValueError("書名含無法用作檔名的字元")
+        output_file = os.path.join(output_dir, output_file)
+
     markdown_lines = []
     
     # 1. 提取主標題（feature 區域）
@@ -365,6 +372,7 @@ def scrape_to_markdown(url, output_file=None, session=None):
         f.write(content)
     
     debug(f"成功生成 Markdown 文件：{output_file} (行數：{len(markdown_lines)})")
+    return output_file
 
 def process_urls_from_file(txt_file, concurrency=None):
     """
